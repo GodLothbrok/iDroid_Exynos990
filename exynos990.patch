@@ -1,0 +1,194 @@
+diff --git a/kernel/main.cpp b/kernel/main.cpp
+index 702ec225..f9b0aca7 100644
+--- a/kernel/main.cpp
++++ b/kernel/main.cpp
+@@ -45,6 +45,7 @@
+ #include "iokit.h"
+ #include "iosurface.h"
+ #include "memobj.h"
++#include "samsung_cores.h"
+ #include "vm.h"
+ 
+ using namespace idroid;
+@@ -93,6 +94,7 @@ void host_rejects_syscall(int, siginfo_t* si, void*) {
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
++  samsung_cores::avoid();
+   {
+     struct sigaction sa{};
+     sa.sa_sigaction = host_rejects_syscall;
+diff --git a/kernel/samsung_cores.h b/kernel/samsung_cores.h
+new file mode 100644
+index 00000000..a4ad14ab
+--- /dev/null
++++ b/kernel/samsung_cores.h
+@@ -0,0 +1,45 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++// Exynos 990: guests on the Mongoose M5 cores fault and can panic Samsung's kernel
++// (tiann/iDroid#1961). Keep this process, and all it forks, on the Arm cores.
++#include <sched.h>
++#include <stdio.h>
++
++namespace samsung_cores {
++
++// MIDR_EL1 bits [31:24] name the implementer; 0x53 is Samsung.
++inline bool is_samsung(const char* cpu_dir, int cpu) {
++  char path[256];
++  snprintf(path, sizeof path, "%s/cpu%d/regs/identification/midr_el1", cpu_dir, cpu);
++  FILE* f = fopen(path, "re");
++  if (!f) return false;
++  unsigned long long midr = 0;
++  const bool read = fscanf(f, "%llx", &midr) == 1;
++  fclose(f);
++  return read && ((midr >> 24) & 0xff) == 0x53;
++}
++
++// Clears the Samsung cores from *set; returns how many.
++inline int strip(const char* cpu_dir, cpu_set_t* set) {
++  int removed = 0;
++  for (int c = 0; c < CPU_SETSIZE; ++c)
++    if (CPU_ISSET(c, set) && is_samsung(cpu_dir, c)) {
++      CPU_CLR(c, set);
++      ++removed;
++    }
++  return removed;
++}
++
++// Call while single-threaded: threads and children inherit the mask.
++inline void avoid() {
++  cpu_set_t set;
++  if (sched_getaffinity(0, sizeof set, &set) != 0) return;
++  const int removed = strip("/sys/devices/system/cpu", &set);
++  if (!removed || !CPU_COUNT(&set)) return;
++  if (sched_setaffinity(0, sizeof set, &set) == 0)
++    fprintf(stderr, "ikernel: kept off %d Samsung cores\n", removed);
++  else
++    perror("ikernel: cannot leave the Samsung cores");
++}
++
++}  // namespace samsung_cores
+diff --git a/tools/fwprep/cache.go b/tools/fwprep/cache.go
+index 75cb4f75..a5f7a60d 100644
+--- a/tools/fwprep/cache.go
++++ b/tools/fwprep/cache.go
+@@ -1157,7 +1157,10 @@ type Options struct {
+ // defaults, which suit a host with every feature.
+ func HostOptions() Options {
+ 	o := hostOptions(runtime.GOOS, runtime.GOARCH, hostHWCap)
+-	o.SoftPacga = coresDiffer(pacgaByCore())
++	// The probe visits each core. Exynos 990 has no PAuth, so there is nothing to ask.
++	if !hasSamsungCores() {
++		o.SoftPacga = coresDiffer(pacgaByCore())
++	}
+ 	return o
+ }
+ 
+diff --git a/tools/fwprep/main.go b/tools/fwprep/main.go
+index 1ab6844f..79c1103b 100644
+--- a/tools/fwprep/main.go
++++ b/tools/fwprep/main.go
+@@ -33,6 +33,7 @@ import (
+ )
+ 
+ func main() {
++	avoidSamsungCores()
+ 	if len(os.Args) < 2 {
+ 		usage()
+ 	}
+diff --git a/tools/fwprep/samsung_linux.go b/tools/fwprep/samsung_linux.go
+new file mode 100644
+index 00000000..e0f9ed9a
+--- /dev/null
++++ b/tools/fwprep/samsung_linux.go
+@@ -0,0 +1,74 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++//go:build linux
++
++package main
++
++import (
++	"fmt"
++	"os"
++	"runtime"
++	"strconv"
++	"strings"
++	"syscall"
++	"unsafe"
++)
++
++// Exynos 990: the Mongoose M5 cores fault this program too (tiann/iDroid#1961).
++
++type cpuMask [16]uint64
++
++func isSamsungCore(dir string, cpu int) bool {
++	b, err := os.ReadFile(fmt.Sprintf("%s/cpu%d/regs/identification/midr_el1", dir, cpu))
++	if err != nil {
++		return false
++	}
++	midr, err := strconv.ParseUint(strings.TrimSpace(string(b)), 0, 64)
++	return err == nil && (midr>>24)&0xff == 0x53
++}
++
++func stripSamsung(dir string, m cpuMask) (out cpuMask, removed int) {
++	out = m
++	for c := 0; c < len(m)*64; c++ {
++		if m[c/64]&(1<<(c%64)) != 0 && isSamsungCore(dir, c) {
++			out[c/64] &^= 1 << (c % 64)
++			removed++
++		}
++	}
++	return out, removed
++}
++
++func hasSamsungCores() bool {
++	for c := 0; c < 64; c++ {
++		if isSamsungCore("/sys/devices/system/cpu", c) {
++			return true
++		}
++	}
++	return false
++}
++
++// avoidSamsungCores narrows this thread's mask and execs itself again, so that every
++// thread of the Go runtime starts with the narrow mask.
++func avoidSamsungCores() {
++	const pinned = "IDROID_CPU_PINNED"
++	if os.Getenv(pinned) != "" {
++		return
++	}
++	runtime.LockOSThread()
++	defer runtime.UnlockOSThread()
++	var cur cpuMask
++	if _, _, e := syscall.RawSyscall(syscall.SYS_SCHED_GETAFFINITY, 0, unsafe.Sizeof(cur), uintptr(unsafe.Pointer(&cur))); e != 0 {
++		return
++	}
++	want, removed := stripSamsung("/sys/devices/system/cpu", cur)
++	if removed == 0 || want == (cpuMask{}) {
++		return
++	}
++	if _, _, e := syscall.RawSyscall(syscall.SYS_SCHED_SETAFFINITY, 0, unsafe.Sizeof(want), uintptr(unsafe.Pointer(&want))); e != 0 {
++		fmt.Fprintln(os.Stderr, "fwprep: cannot leave the Samsung cores:", e)
++		return
++	}
++	os.Setenv(pinned, "1")
++	err := syscall.Exec("/proc/self/exe", os.Args, os.Environ())
++	fmt.Fprintln(os.Stderr, "fwprep: cannot exec again:", err)
++}
+diff --git a/tools/fwprep/samsung_other.go b/tools/fwprep/samsung_other.go
+new file mode 100644
+index 00000000..c6a3ec0d
+--- /dev/null
++++ b/tools/fwprep/samsung_other.go
+@@ -0,0 +1,9 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++//go:build !linux
++
++package main
++
++func hasSamsungCores() bool { return false }
++
++func avoidSamsungCores() {}
