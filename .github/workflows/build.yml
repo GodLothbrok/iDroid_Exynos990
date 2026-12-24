@@ -34,6 +34,9 @@ jobs:
           echo "ANDROID_NDK=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
       - name: Build ikernel, fwprep, and APK
         working-directory: src
+        env:
+          VERSION_NAME: 0.12.0
+          VERSION_CODE: 1498
         run: |
           git apply --recount ../exynos990.patch
           scripts/build.sh
@@ -41,8 +44,10 @@ jobs:
           scripts/build-apk.sh
       - name: Merge official prebuilt libs/assets and sign
         env:
-          # Optional: base64 of a keystore (passwords "android"), so later builds install as updates.
-          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          KEY_ALIAS: ${{ secrets.ALIAS }}
+          KEY_STORE_PASSWORD: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           curl -fsSLo official.apk "https://github.com/tiann/iDroid/releases/download/$TAG/iDroid-$TAG.apk"
           rm -rf extra && mkdir -p extra
@@ -62,14 +67,17 @@ jobs:
 
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           "$BT/zipalign" -f -p 4 merged.apk aligned.apk
-          if [ -n "$KEYSTORE" ]; then
-            echo "$KEYSTORE" | base64 --decode > ks
+          if [ -n "$SIGNING_KEY" ]; then
+            echo "$SIGNING_KEY" | base64 --decode > ks
+            "$BT/apksigner" sign --ks ks --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass "pass:$KEY_STORE_PASSWORD" --key-pass "pass:$KEY_PASSWORD" \
+              --out idroid-exynos990.apk aligned.apk
           else
             keytool -genkeypair -keystore ks -storepass android -keypass android -alias debug \
               -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=local build"
+            "$BT/apksigner" sign --ks ks --ks-pass pass:android --key-pass pass:android \
+              --out idroid-exynos990.apk aligned.apk
           fi
-          "$BT/apksigner" sign --ks ks --ks-pass pass:android --key-pass pass:android \
-            --out idroid-exynos990.apk aligned.apk
           "$BT/apksigner" verify idroid-exynos990.apk
       - uses: actions/upload-artifact@v7
         with:
