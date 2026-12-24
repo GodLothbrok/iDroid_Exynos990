@@ -192,3 +192,16 @@ index 00000000..c6a3ec0d
 +func hasSamsungCores() bool { return false }
 +
 +func avoidSamsungCores() {}
+diff --git a/app/src/dev/idroid/panel/Gpu.java b/app/src/dev/idroid/panel/Gpu.java
+--- a/app/src/dev/idroid/panel/Gpu.java
++++ b/app/src/dev/idroid/panel/Gpu.java
+@@ -639,7 +639,8 @@
+             Collections.addAll(o,
+                     "--env", "IDROID_VULKAN_DRIVER_NAME=" + PANVK,
+                     "--env", "PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1",
+-                    "--env", "MESA_VK_ENABLE_SUBMIT_THREAD=1",
++                    "--env", "MESA_VK_ENABLE_SUBMIT_THREAD=0",
++                    "--env", "PAN_MESA_DEBUG=noafbc,nocrc,sync",
+                     "--driver", libs);
+         } else {
+             Collections.addAll(o, "--env", "IDROID_VULKAN_DRIVER_NAME=" + TURNIP);
