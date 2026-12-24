@@ -1,5 +1,6 @@
-# iDroid v0.12.0 for Exynos 990: rebuilds ikernel and fwprep with exynos990.patch and
-# puts them into the official APK. For your own phone only; do not share the APK.
+# iDroid v0.12.0 for Exynos 990: rebuilds ikernel, fwprep, and the Android app
+# (with exynos990.patch + PanVK sync defaults in Gpu.java), then merges the
+# prebuilt GPU/guest libraries and assets from the official APK.
 name: iDroid Exynos 990
 on: workflow_dispatch
 
@@ -20,31 +21,47 @@ jobs:
         with:
           go-version-file: src/tools/fwprep/go.mod
           cache-dependency-path: src/tools/fwprep/go.sum
-      - name: NDK
+      - name: Android SDK & NDK
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" >/dev/null
+          sudo apt-get install -y ninja-build unzip zip
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;$NDK_VERSION" \
+            "platforms;android-37" >/dev/null || \
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;$NDK_VERSION" \
+            "platforms;android-37.0" >/dev/null
           echo "ANDROID_NDK=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
-      - name: Build
+      - name: Build ikernel, fwprep, and APK
         working-directory: src
         run: |
-          git apply ../exynos990.patch
+          git apply --recount ../exynos990.patch
           scripts/build.sh
           scripts/build-fwprep.sh android
-      - name: Repack and sign
+          scripts/build-apk.sh
+      - name: Merge official prebuilt libs/assets and sign
         env:
           # Optional: base64 of a keystore (passwords "android"), so later builds install as updates.
           KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
         run: |
           curl -fsSLo official.apk "https://github.com/tiann/iDroid/releases/download/$TAG/iDroid-$TAG.apk"
-          mkdir -p lib/arm64-v8a
-          "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-debug \
-            -o lib/arm64-v8a/libikernel.so src/build/android/ikernel
-          cp src/build/android/fwprep lib/arm64-v8a/libfwprep.so
-          zip official.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libfwprep.so
+          rm -rf extra && mkdir -p extra
+          unzip -q official.apk 'lib/*' 'assets/*' -d extra || true
+
+          # Keep our freshly built binaries and APK metadata.
+          rm -f extra/lib/arm64-v8a/libikernel.so \
+                extra/lib/arm64-v8a/libidroidpanel.so \
+                extra/lib/arm64-v8a/libidroidrelay.so \
+                extra/lib/arm64-v8a/libfwprep.so \
+                extra/assets/revision.txt \
+                extra/assets/LICENSE \
+                extra/assets/NOTICES.txt
+
+          cp src/build/apk/base.apk merged.apk
+          (cd extra && zip -r -q ../merged.apk lib assets)
+
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-          "$BT/zipalign" -f -p 4 official.apk aligned.apk
+          "$BT/zipalign" -f -p 4 merged.apk aligned.apk
           if [ -n "$KEYSTORE" ]; then
             echo "$KEYSTORE" | base64 --decode > ks
           else
