@@ -18,6 +18,7 @@ jobs:
           ref: ${{ env.TAG }}
           path: src
           fetch-depth: 0
+          fetch-tags: true
       - uses: actions/setup-go@v7
         with:
           go-version-file: src/tools/fwprep/go.mod
