@@ -328,17 +328,18 @@ func (e *extractor) dir(r volumeReader, id uint64, dest, rel string, stop <-chan
 	return e.dirWalk(r, id, dest, rel, stop, map[uint64]bool{}, 0)
 }
 
-func (e *extractor) dirWalk(r volumeReader, id uint64, dest, rel string, stop <-chan struct{}, onPath map[uint64]bool, depth int) error {
+func (e *extractor) dirWalk(r volumeReader, id uint64, dest, rel string, stop <-chan struct{}, walked map[uint64]bool, depth int) error {
 	select {
 	case <-stop:
 		return nil // a worker failed: extract reports its error
 	default:
 	}
-	if depth > 256 || onPath[id] {
-		return fmt.Errorf("%s: APFS directory cycle or excessive depth", rel)
+	// APFS has no hard links to directories. One met again is in itself, or in two places,
+	// which a few dozen of them can make into more than any host has room for.
+	if depth > 256 || walked[id] {
+		return fmt.Errorf("%s: APFS directory in a cycle or in two places, or too deep", rel)
 	}
-	onPath[id] = true
-	defer delete(onPath, id)
+	walked[id] = true
 	entries, err := r.ReadDirID(id)
 	if err != nil {
 		return fmt.Errorf("%s: %w", rel, err)
@@ -374,7 +375,7 @@ func (e *extractor) dirWalk(r volumeReader, id uint64, dest, rel string, stop <-
 		path := filepath.Join(dest, ent.Name)
 		switch ent.Type {
 		case uint16(types.DT_DIR):
-			if err := e.dirWalk(r, ent.ID, path, childRel, stop, onPath, depth+1); err != nil {
+			if err := e.dirWalk(r, ent.ID, path, childRel, stop, walked, depth+1); err != nil {
 				return err
 			}
 		case uint16(types.DT_LNK):
@@ -382,7 +383,7 @@ func (e *extractor) dirWalk(r volumeReader, id uint64, dest, rel string, stop <-
 			if err != nil {
 				return fmt.Errorf("%s: %w", childRel, err)
 			}
-			os.Remove(path)
+			unlink(path)
 			if err := os.Symlink(target, path); err != nil {
 				return err
 			}
@@ -466,6 +467,20 @@ func (e *extractor) unpack(r volumeReader, buf []byte, job fileJob) error {
 	return nil
 }
 
+// unlink makes way for a link. Unlike os.Remove it leaves an empty folder: the files and the
+// mode it is still to be given would go where the link points.
+func unlink(path string) error {
+	for {
+		err := syscall.Unlink(path)
+		if err == nil {
+			return nil
+		}
+		if err != syscall.EINTR { // as os.Remove does
+			return &os.PathError{Op: "unlink", Path: path, Err: err}
+		}
+	}
+}
+
 // Android may deny hard links to an app. A copy needs the complete file too.
 func linkOrCopy(from, to string) error {
 	err := os.Link(from, to)
@@ -473,7 +488,7 @@ func linkOrCopy(from, to string) error {
 		return nil
 	}
 	// A denied link may not have checked whether the destination exists.
-	if removeErr := os.Remove(to); removeErr != nil && !os.IsNotExist(removeErr) {
+	if removeErr := unlink(to); removeErr != nil && !os.IsNotExist(removeErr) {
 		return removeErr
 	}
 	if os.IsExist(err) && os.Link(from, to) == nil {

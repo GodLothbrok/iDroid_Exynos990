@@ -96,6 +96,7 @@ void qos_nice_init() {
   g_base_nice = base;
   g_min_nice = min_nice;
   g_nice_usable = g_qos_nice && min_nice <= base;
+  if (g_nice_usable) g_nice_reset_new_thread = [] { qos_nice_reset_self(); };
   if (g_qos_nice && min_nice > base)
     logf("ikernel: QoS niceness off: RLIMIT_NICE %ld would not let a thread back to nice %d",
          static_cast<long>(rl.rlim_cur), base);
@@ -199,6 +200,8 @@ void* host_thread_main(void* arg) {
     s.state.x[18] = 0;
     th->tsd = 0;
     if (s.ready) sem_post(s.ready);
+    wait_task_hold();
+    end_if_terminating();
     idroid_enter_guest_state(&s.state.x[0]);
   }
   th->tsd = s.regs.x18;
@@ -208,12 +211,18 @@ void* host_thread_main(void* arg) {
   // the live table has no room for cannot be found, so it could never be resumed: it starts at
   // once (as every thread did before), rather than wait for ever.
   const bool hold = s.suspended && thread_registered(th);
-  if (hold) __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+  if (hold) {
+    __atomic_store_n(&th->unstarted, 1, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+  }
   if (s.ready) sem_post(s.ready);
   for (int32_t c; hold && (c = __atomic_load_n(&th->suspend_count, __ATOMIC_SEQ_CST)) > 0;) {
     end_if_terminating();
     futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
   }
+  if (hold) thread_mark_started(th);
+  wait_task_hold();
+  end_if_terminating();
   idroid_enter_guest_regs(&s.regs.x[0]);
 }
 
@@ -476,7 +485,7 @@ void start_worker(const Request& rq, WakeBatch* batch) {
     create_err = EAGAIN;
   } else {
     ++g_starting_workers;
-    create_err = create_host_thread(&t, &attr, host_thread_main, s);
+    create_err = create_guest_thread(&t, &attr, host_thread_main, s);
     if (create_err) --g_starting_workers;
   }
   if (create_err != 0) {
@@ -629,6 +638,9 @@ bool park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
   Worker* w = t_worker;
   if (!w || !c.th) return false;
   sync_worker_port(c.th, w);
+  // XNU clears the adopted thread voucher on every workqueue return/park so a
+  // persona voucher adopted for one work item never leaks onto the next recycled item.
+  ipc::thread_set_voucher_by_key(w->port_key, 0);
   GuestRegs r;
   if (workloop) {
     // Same workloop again if it still has work (its changes applied first).
@@ -776,7 +788,7 @@ int start(Start* s) {
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
   pthread_attr_setstacksize(&attr, 64 * 1024);
   pthread_t t;
-  int err = create_host_thread(&t, &attr, host_thread_main, s);
+  int err = create_guest_thread(&t, &attr, host_thread_main, s);
   pthread_attr_destroy(&attr);
   if (err) {
     delete s;
@@ -847,11 +859,17 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
 trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a) {
   if (a[0] && a[1]) vm::deallocate(a[0], a[1]);
   if (a[3]) ipc::semaphore_signal(static_cast<uint32_t>(a[3]), false);
-  // The thread is gone: so is its port, and the right libpthread kept for it (a[2]) is
-  // released, as XNU does here.
+  // Destroy the dying thread's actual kThread port by its stable key so its adopted
+  // voucher and port are released even if the guest dropped its original send-right name,
+  // while releasing the libpthread-supplied name a[2] separately as XNU does.
+  uint64_t own_key = c.th ? __atomic_load_n(&c.th->thread_port_key, __ATOMIC_ACQUIRE) : 0;
+  if (!own_key && c.th && c.th->thread_port)
+    own_key = ipc::kobject_key(c.th->thread_port, mig::Kobj::kThread);
+  if (own_key) ipc::kobject_destroy_key(own_key);
   if (a[2]) {
-    ipc::kobject_destroy(static_cast<uint32_t>(a[2]));
-    ipc::port_deallocate(static_cast<uint32_t>(a[2]));
+    const uint32_t kthport = static_cast<uint32_t>(a[2]);
+    if (!own_key) ipc::kobject_destroy(kthport);
+    ipc::port_deallocate(kthport);
   }
   if (gettid() == getpid()) {
     // The main thread (dispatch_main): a host leader that exits turns the process into

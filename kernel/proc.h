@@ -481,6 +481,9 @@ bool container_of_pid(int32_t pid, char* out, size_t cap);
 bool self_container(char* out, size_t cap);
 // Lock-free check for whether the calling process currently has a non-empty container.
 bool has_container();
+// Whether that container is one the process was given, not one only guessed from HOME or
+// CFFIXED_USER_HOME at spawn: what Sandbox call 0x43 answers.
+bool container_expected();
 // Per-task dyld_all_image_infos for SET_DYLD_IMAGES and TASK_DYLD_INFO.
 bool update_dyld_info(uint64_t addr, uint64_t size);
 bool dyld_info_of_pid(int32_t pid, uint64_t* addr, uint64_t* size);
@@ -526,6 +529,7 @@ struct TaskSuppressionPolicy {
 bool task_suppression_of_pid(int32_t pid, TaskSuppressionPolicy* out);
 bool set_task_suppression_of_pid(int32_t pid, const TaskSuppressionPolicy& policy);
 trap::Sys suspend_resume(int32_t pid, bool suspend);
+trap::Sys pid_suspend_resume(int32_t pid, bool suspend);
 // task_suspend/task_resume on a task port (MIG), by task index.
 int task_suspend_resume(int task, bool suspend);
 

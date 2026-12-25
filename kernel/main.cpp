@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <dirent.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -25,6 +26,7 @@
 #include "device_id.h"
 #include "diskimage.h"
 #include "fileport.h"
+#include "fsevents.h"
 #include "sensors.h"
 #include "gpu.h"
 #include "home_cores.h"
@@ -45,6 +47,7 @@
 #include "sandbox.h"
 #include "shm.h"
 #include "sysv_sem.h"
+#include "sysv_shm.h"
 #include "proc.h"
 #include "iokit.h"
 #include "iosurface.h"
@@ -384,8 +387,10 @@ int main(int argc, char** argv) {
   ipc::init(first_pid);
   proc::init_first(first_pid);
   sysv_sem::init();
+  sysv_shm::init();
   proc::load_tweak_daemons();
   fileport::init();
+  fsevents::init();
   if (darwin::g_macos_ssv) tcp_endpoints::init();
   memobj::init();
   if (first_pid == 1) memobj::start_collector();
@@ -403,6 +408,10 @@ int main(int argc, char** argv) {
     if (wait_wifi && !wifi::wait_for_report_until(deadline))
       logf("ikernel: wifi link: no initial reading");
   }
+  // Android's Zygote starts app processes with umask 0077; XNU's PID 1 starts with CMASK
+  // (0022). Reset it right before entering the guest so daemons like macOS's installd do not
+  // create /Applications folders as 0700 root:wheel (unreadable by user darwin).
+  umask(0022);
   install_signal_handlers();
   install_seccomp();
   char* gargv[64];

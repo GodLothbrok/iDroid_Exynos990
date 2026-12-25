@@ -14,6 +14,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	apfs "github.com/blacktop/go-apfs"
 	"github.com/blacktop/go-apfs/types"
@@ -46,6 +47,50 @@ func TestInstallEntries(t *testing.T) {
 	}
 	if got := watch(iosCacheDir, slices.Clone(entries)); !slices.Equal(got, []apfs.Entry{large, main, other}) {
 		t.Errorf("system cache: %v", got)
+	}
+}
+
+// The System volume's links decide where a cryptex goes, but not out of the root.
+func TestCryptexStaysInRoot(t *testing.T) {
+	for _, tc := range []struct {
+		name, link, at string
+		ok             bool
+	}{
+		{"no link", "", "private/preboot/Cryptexes/OS", true},
+		{"a link in the root", "System/Volumes/Preboot", "System/Volumes/Preboot/Cryptexes/OS", true},
+		{"a link out of it", "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, outside := t.TempDir(), t.TempDir()
+			if err := os.MkdirAll(filepath.Join(root, "private"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(root, "private/preboot")
+			if tc.link != "" {
+				if err := os.MkdirAll(filepath.Join(root, tc.link), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("../"+tc.link, link); err != nil {
+					t.Fatal(err)
+				}
+			} else if !tc.ok {
+				if err := os.Symlink(outside, link); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := mkdirInRoot(root, filepath.Join(root, "private/preboot/Cryptexes/OS"))
+			if (err == nil) != tc.ok {
+				t.Error(err)
+			}
+			if tc.ok {
+				if st, err := os.Stat(filepath.Join(root, tc.at)); err != nil || !st.IsDir() {
+					t.Error("no directory at", tc.at, err)
+				}
+			}
+			if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+				t.Errorf("outside the root: %v, %v", entries, err)
+			}
+		})
 	}
 }
 
@@ -275,6 +320,61 @@ func TestExtractPreservesSetuidAndSetgid(t *testing.T) {
 	}
 	if uid, gid := binary.LittleEndian.Uint32(owner[0:4]), binary.LittleEndian.Uint32(owner[4:8]); uid != 0 || gid != 80 {
 		t.Fatalf("owner xattr = %d:%d, want 0:80", uid, gid)
+	}
+}
+
+// Where names differ only in case to the volume but not to the host, a link can meet a folder
+// whose files are still queued: they must not follow it.
+func TestExtractLinkDoesNotReplaceDirectory(t *testing.T) {
+	outside, dest := t.TempDir(), t.TempDir()
+	v := testVolume{
+		dirs: map[uint64][]apfs.Entry{
+			1: {{ID: 3, Name: "x", Type: uint16(types.DT_DIR)}},
+			2: {{ID: 4, Name: "x", Type: uint16(types.DT_LNK)}},
+			3: {{ID: 5, Name: "file", Type: uint16(types.DT_REG)}},
+		},
+		links: map[uint64]string{4: outside},
+		files: map[uint64]*apfs.File{3: {Mode: 0o755}, 5: {Mode: 0o644}},
+	}
+	e := &extractor{jobs: make(chan fileJob, 1), first: map[uint64]*fileTarget{}}
+	if err := e.dir(v, 1, dest, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.dir(v, 2, dest, "", nil); err == nil {
+		t.Error("a link replaced a directory")
+	}
+	if err := e.unpack(v, make([]byte, 64), <-e.jobs); err != nil {
+		t.Error(err)
+	}
+	if _, err := os.Lstat(filepath.Join(outside, "file")); err == nil {
+		t.Error("wrote through the link")
+	}
+}
+
+// 40 directories, each with the next under two names: refused, not walked 2^40 times.
+func TestAPFSDirectoryInTwoPlaces(t *testing.T) {
+	v := testVolume{dirs: map[uint64][]apfs.Entry{}, files: map[uint64]*apfs.File{}}
+	for id := uint64(2); id < 42; id++ {
+		v.dirs[id] = []apfs.Entry{{ID: id + 1, Name: "a", Type: uint16(types.DT_DIR)}, {ID: id + 1, Name: "b", Type: uint16(types.DT_DIR)}}
+		v.files[id] = &apfs.File{Mode: 0o755}
+	}
+	for name, walk := range map[string]func() error{
+		"apfsNeed": func() error { _, _, err := apfsNeed(v, 2); return err },
+		"extract": func() error {
+			e := &extractor{jobs: make(chan fileJob, 64), first: map[uint64]*fileTarget{}}
+			return e.dir(v, 2, t.TempDir(), "", nil)
+		},
+	} {
+		done := make(chan error, 1)
+		go func() { done <- walk() }()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Errorf("%s: no error", name)
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatalf("%s: still walking after 20 seconds", name)
+		}
 	}
 }
 
