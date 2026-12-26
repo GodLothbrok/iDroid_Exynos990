@@ -1,6 +1,7 @@
-# iDroid v0.12.0 for Exynos 990: rebuilds ikernel, fwprep, and the Android app
-# (with exynos990.patch + PanVK sync defaults in Gpu.java), then merges the
-# prebuilt GPU/guest libraries and assets from the official APK.
+  # iDroid for Exynos 990 (side-by-side installable alongside official tiann/iDroid):
+# rebuilds ikernel, fwprep, and the Android app with exynos990.patch + PanVK sync
+# defaults in Gpu.java, renames the APK package to APP_PKG, then merges prebuilt
+# GPU/guest libraries and assets from the official APK.
 name: iDroid Exynos 990
 on: workflow_dispatch
 
@@ -10,6 +11,8 @@ jobs:
     env:
       TAG: v0.12.0
       NDK_VERSION: 29.0.14206865
+      APP_PKG: dev.idroid.panel.exynos990
+      APP_NAME: "iDroid Exynos"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/checkout@v7
@@ -40,6 +43,62 @@ jobs:
           git apply --recount ../exynos990.patch
           grep -q 'MESA_VK_ENABLE_SUBMIT_THREAD=0' app/src/dev/idroid/panel/Gpu.java
           grep -q 'PAN_MESA_DEBUG=noafbc,nocrc,sync' app/src/dev/idroid/panel/Gpu.java
+
+          # Rename package/authorities/sockets/label for side-by-side install
+          # while keeping Java package & R.java as dev.idroid.panel.
+          python3 - << 'EOF'
+          import os, pathlib
+
+          pkg = os.environ["APP_PKG"]
+          name = os.environ["APP_NAME"]
+
+          def sub(path, pairs):
+              p = pathlib.Path(path)
+              if not p.exists():
+                  return
+              txt = p.read_text(encoding="utf-8")
+              orig = txt
+              for old, new in pairs:
+                  txt = txt.replace(old, new)
+              if txt != orig:
+                  p.write_text(txt, encoding="utf-8")
+                  print(f"patched {path}")
+
+          sub("app/AndroidManifest.xml", [
+              ('android:label="iDroid"', f'android:label="{name}"'),
+              ('android:taskAffinity="dev.idroid.panel.', f'android:taskAffinity="{pkg}.'),
+              ('android:authorities="dev.idroid.panel.', f'android:authorities="{pkg}.'),
+          ])
+          sub("app/res/xml/shortcuts.xml", [
+              ('android:targetPackage="dev.idroid.panel"', f'android:targetPackage="{pkg}"'),
+          ])
+
+          j = "app/src/dev/idroid/panel"
+          sub(f"{j}/LogProvider.java", [('"dev.idroid.panel.logs"', f'"{pkg}.logs"')])
+          sub(f"{j}/PrivilegeBinderProvider.java", [('"dev.idroid.panel.privilege"', f'"{pkg}.privilege"')])
+          sub(f"{j}/IosFiles.java", [('"dev.idroid.panel.files"', f'"{pkg}.files"')])
+          sub(f"{j}/Gpu.java", [
+              ('"@dev.idroid.panel.gpu-probe."', f'"@{pkg}.gpu-probe."'),
+              ('"@dev.idroid.panel.gpu."', f'"@{pkg}.gpu."'),
+          ])
+          sub(f"{j}/MacDesktop.java", [('PACKAGE_ID = "dev.idroid.panel"', f'PACKAGE_ID = "{pkg}"')])
+          sub(f"{j}/DownloadService.java", [('"dev.idroid.panel.download.', f'"{pkg}.download.')])
+          sub(f"{j}/GuestQuickActions.java", [('"dev.idroid.panel.GUEST_QUICK_ACTIONS"', f'"{pkg}.GUEST_QUICK_ACTIONS"')])
+          sub(f"{j}/Installer.java", [('"dev.idroid.panel.INSTALL"', f'"{pkg}.INSTALL"')])
+          sub(f"{j}/MainActivity.java", [('"dev.idroid.panel.MAC_RESTARTED"', f'"{pkg}.MAC_RESTARTED"')])
+          sub(f"{j}/SetupActivity.java", [('"dev.idroid.panel.setup.', f'"{pkg}.setup.')])
+
+          # Tell aapt2 to rename only the APK manifest package (keeps R.java in dev.idroid.panel).
+          b = pathlib.Path("scripts/build-apk.sh")
+          btxt = b.read_text(encoding="utf-8")
+          target = '"$AAPT2" link --debug-mode '
+          assert target in btxt, "aapt2 link line not found in scripts/build-apk.sh"
+          b.write_text(
+              btxt.replace(target, f'"$AAPT2" link --debug-mode --rename-manifest-package {pkg} ', 1),
+              encoding="utf-8",
+          )
+          EOF
+
           scripts/build.sh
           scripts/build-fwprep.sh android
           scripts/build-apk.sh
