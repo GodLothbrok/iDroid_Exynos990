@@ -7,6 +7,7 @@
 <h1 align="center">iDroid</h1>
 
 <p align="center">
+  This repository is now archived because the issue has been fixed in Tiann's repository.
   Run unmodified iOS natively on Android, inside an ordinary app.<br>
   Or iPadOS, macOS, watchOS, tvOS.<br>
   No flashing. No root. No CPU emulation.
