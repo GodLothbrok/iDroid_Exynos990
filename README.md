@@ -1,3 +1,5 @@
+###This repository is now archived because the issue has been fixed in Tiann's repository.
+
 <p align="center">
   <img src="assets/idroid-logo.svg" alt="iDroid" width="96" height="96">
 </p>
