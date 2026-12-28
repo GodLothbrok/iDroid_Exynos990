@@ -100,9 +100,10 @@ pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
   hostlink::volume_before_fork();
   torch::before_fork();
   hostlink::torch_before_fork();
+  // Closing a file port's descriptor takes wifi's lock under fileport's.
+  fileport::before_fork();
   wifi::before_fork();
   hostlink::wifi_before_fork();
-  fileport::before_fork();
   trap::necp_before_fork();
   // IOSurface attach acquires its local lock before the GPU RAM lock.
   iosurface::before_fork();
@@ -111,9 +112,9 @@ pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
     sysv_shm::after_fork(false);
     iosurface::after_fork(false);
     trap::necp_after_fork();
-    fileport::after_fork(false);
     hostlink::wifi_after_fork(false);
     wifi::after_fork(false);
+    fileport::after_fork(false);
     hostlink::torch_after_fork(false);
     torch::after_fork(false);
     hostlink::volume_after_fork(false);
@@ -163,9 +164,9 @@ pid_t fork_guest(int32_t inherit_shm_child_pid = 0) {
   sysv_shm::after_fork(child == 0);
   iosurface::after_fork(child == 0);
   trap::necp_after_fork();
-  fileport::after_fork(child == 0);
   hostlink::wifi_after_fork(child == 0);
   wifi::after_fork(child == 0);
+  fileport::after_fork(child == 0);
   hostlink::torch_after_fork(child == 0);
   torch::after_fork(child == 0);
   hostlink::volume_after_fork(child == 0);
@@ -1136,6 +1137,20 @@ int task_of_pid(int32_t pid) {
   return p && !p->exited ? p->task : -1;
 }
 
+// Gives the process at `host` the oom_score_adj of what it runs. Raising it needs no privilege, nor
+// does lowering it again as far as what the app was started with; where Android refuses, it stays.
+static void write_oom_score_adj(pid_t host, int score) {
+  if (host <= 0) return;
+  char file[48], value[16];
+  path::format_proc_pid(file, sizeof file, host, "/oom_score_adj");
+  const int fd = open(file, O_WRONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  const int n = snprintf(value, sizeof value, "%d", score);
+  if (n > 0 && static_cast<size_t>(n) < sizeof value)
+    (void)!write(fd, value, static_cast<size_t>(n));
+  close(fd);
+}
+
 void record_exec_image(const char* gpath, char* canonical_out, size_t canonical_cap, int argc,
                        const char* const* argv) {
   ExecImage img = {};
@@ -1175,6 +1190,8 @@ void record_exec_image(const char* gpath, char* canonical_out, size_t canonical_
       me.args_len = static_cast<uint16_t>(me.args_len + n);
       ++me.argc;
     }
+    // Here, for pid_suspend may already hold this process, and sets this under the same lock.
+    write_oom_score_adj(getpid(), oom_score_adj(me.path, me.hold.held));
   }
   if (canonical_out && canonical_cap) snprintf(canonical_out, canonical_cap, "%s", stored);
 }
@@ -1677,6 +1694,10 @@ static void clear_assumed_identity();
     _exit(127);
   }
   {
+    shm::Hold h(g->lock);
+    memcpy(self().image.uuid, exe.uuid, sizeof exe.uuid);
+  }
+  {
     // XNU clears per-thread assumed credentials (UT_SETUID / settid) on exec.
     clear_assumed_identity();
     char host_path[path::kMax], canonical_path[path::kMax];
@@ -1864,7 +1885,7 @@ bool ending() { return g_ending.load(std::memory_order_acquire) != 0; }
 void stay_if_ending() {
   const int by = g_ending.load(std::memory_order_acquire);
   if (by == 0 || by == gettid()) return;
-  while (true) pause();  // (until the host ends the process)
+  while (true) shm::wait_for_signal();  // (until the host ends the process)
 }
 
 void note_tweak_culprit(const char* dylib_name, bool from_backtrace) {
@@ -2128,6 +2149,15 @@ bool is_webkit_helper(std::string_view gp) {
          gp.find("com.apple.WebKit.GPU") != std::string_view::npos;
 }
 
+bool is_protected_suspended_app_base(std::string_view base) {
+  static constexpr std::string_view kProtectedApps[] = {
+      "PosterBoard", "InputUI", "Spotlight", "SpringBoard", "Carousel",
+  };
+  for (std::string_view k : kProtectedApps)
+    if (base == k) return true;
+  return false;
+}
+
 }  // namespace
 
 bool is_early_shed_appex(const char* path) {
@@ -2183,6 +2213,21 @@ int shed_tier(const char* path, long pct, const ShedLevels& levels, bool busy) {
     return pct < levels.critical_pct ? 2 : -1;
   }
   return -1;
+}
+
+int oom_score_adj(const char* path, bool suspended) {
+  if (!path || !*path || is_protected_daemon(path)) return 0;
+  const std::string_view gp(path);
+  if (is_webkit_helper(gp)) return 200;  // on macOS in an .xpc, not an extension
+  if (gp.find(".appex/") != std::string_view::npos) return 500;
+  if (gp.find(".app/") != std::string_view::npos) {
+    const size_t slash = gp.rfind('/');
+    const std::string_view base = slash == std::string_view::npos ? gp : gp.substr(slash + 1);
+    if (is_protected_suspended_app_base(base)) return 200;
+    if (gp.starts_with("/System/Library/")) return 300;
+    return suspended ? 600 : 200;
+  }
+  return 300;
 }
 
 int shed_budget(long total_kb, long avail_kb, long swap_total_kb, long swap_free_kb,
@@ -2417,15 +2462,6 @@ void IdleExitHistory::reaped(const char* path, int64_t now_ns) {
 }
 
 namespace {
-
-bool is_protected_suspended_app_base(std::string_view base) {
-  static constexpr std::string_view kProtectedApps[] = {
-      "PosterBoard", "InputUI", "Spotlight", "SpringBoard", "Carousel",
-  };
-  for (std::string_view k : kProtectedApps)
-    if (base == k) return true;
-  return false;
-}
 
 bool is_helper_app_path(std::string_view gp, std::string_view base) {
   if (!gp.starts_with("/Applications/")) return false;
@@ -3853,7 +3889,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   } else {
     stay_if_ending();
     threads::kill_others();
-    trap::reset_sync_after_fork();
+    trap::reset_sync_after_fork(/*exec=*/true);
     gpu::reset_after_fork();
     iokit::forget_credentials();
     // Collapse any per-thread __pthread_chdir into the process cwd before PSFA_CHDIR runs.
@@ -4131,7 +4167,7 @@ static void prepare_exec_replace() {
   iosurface::reset_after_fork();
   sysv_shm::reset_after_fork();
   iokit::reset_after_fork();
-  trap::reset_sync_after_fork();
+  trap::reset_sync_after_fork(/*exec=*/true);
   trap::close_exec_pipes();
   trap::necp_reset(trap::NecpReset::Exec);
 }
@@ -5290,6 +5326,26 @@ int terminate_process(int32_t gpid) {
   return 0;
 }
 
+// Whether a signal this process causes itself is handed to the host. pid 1 is left alone by a
+// signal it does not catch: its end would be the system's.
+static bool host_takes_own(int dsig) {
+  return self().pid == 1 ? guest_signal_is_caught(dsig) : guest_signal_for_host(dsig);
+}
+
+// Whether kill() of the calling process itself is not handed to the host.
+static bool keep_from_self(int sig, int dsig) {
+  if (sig == SIGKILL || sig == SIGSTOP || sig == SIGCONT) return false;
+  return !host_takes_own(dsig);
+}
+
+void signal_self(int dsig) {
+  const int sig = darwin_signal_to_linux(dsig);
+  if (sig <= 0) return;
+  post_signal(self().pid, dsig);
+  if (host_takes_own(dsig)) ::kill(getpid(), sig);
+  else ILOG(kMissing, "signal %d to itself: not sent", dsig);
+}
+
 // kill(pid, signum, posix)
 trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
   int32_t gpid = static_cast<int32_t>(a[0]);
@@ -5328,14 +5384,20 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
         // Posted to every live target of the group, as XNU does (a signal a process ignores
         // still posts its note), whether or not it is delivered below.
         gpids[nposts++] = p.pid;
-        if (p.pid == self().pid && sig != 0 && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT &&
-            !guest_signal_is_caught(dsig))
-          continue;
+        if (p.pid == self().pid && dsig != 0 && keep_from_self(sig, dsig)) continue;
         targets[ntargets] = p.host_pid;
         target_gpids[ntargets] = p.pid;
         ++ntargets;
       }
     }
+    // The caller last: a signal that ends it does so as it is sent, and XNU has given the whole
+    // group its signal by then.
+    for (int i = 0; i + 1 < ntargets; ++i)
+      if (target_gpids[i] == self().pid) {
+        std::swap(targets[i], targets[ntargets - 1]);
+        std::swap(target_gpids[i], target_gpids[ntargets - 1]);
+        break;
+      }
     // Post first, so a group that holds only this process still fires its note even when the
     // signal is not delivered to it below (XNU posts an ignored signal's note). A zero signal
     // only probes, so it posts nothing. With nobody to signal, a group that exists answers
@@ -5383,9 +5445,8 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
   // Posted whether or not it reaches a handler: a masked or ignored signal still fires the
   // EVFILT_SIGNAL watch (XNU posts the note from psignal_internal).
   post_signal(gpid, dsig);
-  if (gpid == self().pid && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT &&
-      !guest_signal_is_caught(static_cast<int>(a[1]))) {
-    ILOG(kMissing, "kill(self, %d): guest signal has no handler", static_cast<int>(a[1]));
+  if (gpid == self().pid && keep_from_self(sig, dsig)) {
+    ILOG(kMissing, "kill(self, %d): not sent", dsig);
     return trap::Sys::ok();
   }
   if ((sig == SIGKILL ? sigkill_from(gpid, hpid, self().pid) : ::kill(hpid, sig)) != 0)
@@ -5961,9 +6022,13 @@ trap::Sys pid_suspend_resume(int32_t pid, bool suspend) {
                                  .count();
       p->held_since_ns = now_ns > 0 ? now_ns : 1;
       __atomic_store_n(&p->hold.held, 1, __ATOMIC_RELEASE);
+      const int next = oom_score_adj(p->path, true);
+      if (next != oom_score_adj(p->path, false)) write_oom_score_adj(p->host_pid, next);
       return trap::Sys::ok();
     }
     if (p->hold.held) {
+      const int next = oom_score_adj(p->path, false);
+      if (next != oom_score_adj(p->path, true)) write_oom_score_adj(p->host_pid, next);
       p->held_since_ns = 0;
       __atomic_store_n(&p->hold.held, 0, __ATOMIC_RELEASE);
       shm::wake_all(&p->hold.seq);
