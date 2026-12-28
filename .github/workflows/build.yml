@@ -40,11 +40,7 @@ jobs:
       - name: Build ikernel, fwprep, and APK
         working-directory: src
         run: |
-          git apply --recount ../exynos990.patch
-          grep -q 'MESA_VK_ENABLE_SUBMIT_THREAD=0' app/src/dev/idroid/panel/Gpu.java
-          grep -q 'PAN_MESA_DEBUG=noafbc,nocrc,sync' app/src/dev/idroid/panel/Gpu.java
-
-          # Rename package/authorities/sockets/label for side-by-side install
+          # Patch PanVK sync defaults in Gpu.java + rename package for side-by-side install
           # while keeping Java package & R.java as dev.idroid.panel.
           python3 - << 'EOF'
           import os, pathlib
@@ -64,6 +60,19 @@ jobs:
                   p.write_text(txt, encoding="utf-8")
                   print(f"patched {path}")
 
+          # 1) Exynos 990 PanVK stability patch (must match exact line in Gpu.java)
+          gpu_path = pathlib.Path("app/src/dev/idroid/panel/Gpu.java")
+          gpu_txt = gpu_path.read_text(encoding="utf-8")
+          old_panvk = '"--env", "MESA_VK_ENABLE_SUBMIT_THREAD=1",'
+          new_panvk = (
+              '"--env", "MESA_VK_ENABLE_SUBMIT_THREAD=0",\n'
+              '                    "--env", "PAN_MESA_DEBUG=noafbc,nocrc,sync",'
+          )
+          assert old_panvk in gpu_txt, "MESA_VK_ENABLE_SUBMIT_THREAD=1 not found in Gpu.java"
+          gpu_path.write_text(gpu_txt.replace(old_panvk, new_panvk, 1), encoding="utf-8")
+          print("patched PanVK env in Gpu.java")
+
+          # 2) Side-by-side package rename
           sub("app/AndroidManifest.xml", [
               ('android:label="iDroid"', f'android:label="{name}"'),
               ('android:taskAffinity="dev.idroid.panel.', f'android:taskAffinity="{pkg}.'),
@@ -88,7 +97,7 @@ jobs:
           sub(f"{j}/MainActivity.java", [('"dev.idroid.panel.MAC_RESTARTED"', f'"{pkg}.MAC_RESTARTED"')])
           sub(f"{j}/SetupActivity.java", [('"dev.idroid.panel.setup.', f'"{pkg}.setup.')])
 
-          # Tell aapt2 to rename only the APK manifest package (keeps R.java in dev.idroid.panel).
+          # 3) Tell aapt2 to rename only the APK manifest package (keeps R.java in dev.idroid.panel).
           b = pathlib.Path("scripts/build-apk.sh")
           btxt = b.read_text(encoding="utf-8")
           target = '"$AAPT2" link --debug-mode '
@@ -98,6 +107,9 @@ jobs:
               encoding="utf-8",
           )
           EOF
+
+          grep -q 'MESA_VK_ENABLE_SUBMIT_THREAD=0' app/src/dev/idroid/panel/Gpu.java
+          grep -q 'PAN_MESA_DEBUG=noafbc,nocrc,sync' app/src/dev/idroid/panel/Gpu.java
 
           scripts/build.sh
           scripts/build-fwprep.sh android
