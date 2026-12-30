@@ -1,7 +1,7 @@
-  # iDroid for Exynos 990 (side-by-side installable alongside official tiann/iDroid):
-# rebuilds ikernel, fwprep, and the Android app with exynos990.patch + PanVK sync
-# defaults in Gpu.java, renames the APK package to APP_PKG, then merges prebuilt
-# GPU/guest libraries and assets from the official APK.
+# iDroid for Exynos 990 (side-by-side installable alongside official tiann/iDroid):
+# rebuilds ikernel, fwprep, and the Android app with PanVK sync defaults in Gpu.java,
+# renames the APK package to APP_PKG, then merges prebuilt GPU/guest libraries and
+# assets from the official APK.
 name: iDroid Exynos 990
 on: workflow_dispatch
 
