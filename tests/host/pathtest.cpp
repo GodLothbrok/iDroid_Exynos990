@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -409,6 +410,51 @@ int main() {
   // With the slash after it the prefix is the whole path: the root, as XNU resolves it.
   snprintf(want, sizeof want, "%s/", root);
   expect("/.nofollow/", 0, want);
+
+  // A name is found by any of its canonical spellings, as on APFS, and keeps its own.
+  {
+    const char *composed = "/dir/caf\u00e9", *decomposed = "/dir/cafe\u0301";
+    at(composed, p); mkdir(p, 0755);
+    snprintf(want, sizeof want, "%s/file", p);
+    if (FILE* f = fopen(want, "w")) fclose(f);
+    expect("/dir/cafe\u0301/file", 0, want);
+    expect("/dir/caf\u00e9/file", 0, want);
+    expect(decomposed, 0, p);
+    expect(decomposed, 0, p, false);  // lstat, unlink, rename
+    // Two files there by their exact names each stay their own.
+    at(decomposed, want); mkdir(want, 0755);
+    expect(decomposed, 0, want);
+    expect(composed, 0, p);
+    at("/dir/\ud55c\uae00", want); mkdir(want, 0755);  // Hangul syllables, asked for by letters
+    expect("/dir/\u1112\u1161\u11ab\u1100\u1173\u11af", 0, want);
+    at("/dir/\u3099\u304b\u3099", want); mkdir(want, 0755);
+    expect("/dir/\u3099\u304c", 0, want);
+    at("/dir/a\u0323\u0307", want); mkdir(want, 0755);  // marks in the other order
+    expect("/dir/a\u0307\u0323", 0, want);
+    at("/dir/\u095c", want); mkdir(want, 0755);  // Hindi, which NFC leaves in two
+    expect("/dir/\u0921\u093c", 0, want);
+    at("/dir/\u09c7\u09be", want); mkdir(want, 0755);
+    expect("/dir/\u09cb", 0, want);
+    at("/dir/a\u0301", want);  // another name, and one that is not there, stay as asked for
+    expect("/dir/a\u0301", 0, want);
+    at("/dir/cafe", want);
+    expect("/dir/cafe", 0, want);
+    at("/dir/ti\u00ea\u0301ng Vi\u00ea\u0323t", want); mkdir(want, 0755);  // Vietnamese from Windows
+    expect("/dir/tie\u0302\u0301ng Vie\u0323\u0302t", 0, want);
+    at("/dir/\ufa10\u30ac", want); mkdir(want, 0755);  // Foundation takes only the second apart
+    expect("/dir/\ufa10\u30ab\u3099", 0, want);
+    // No UTF-8, so no other spelling: a byte, and "..", "/" and "a" written too long.
+    for (const char* odd : {"/dir/caf\xe9", "/dir/\xe0\x80\xae\xe0\x80\xae", "/dir/\xe0\x80\xaf", "/dir/\xf0\x80\x81\xa1", "/dir/\xed\xa0\x80"}) {
+      at(odd, want);
+      expect(odd, 0, want);
+    }
+    std::string many;  // 80 syllables: letter by letter longer than a host name can be
+    for (int i = 0; i < 80; ++i) many += "\uac00";
+    at(("/dir/" + many).c_str(), want); mkdir(want, 0755);
+    std::string letters;
+    for (int i = 0; i < 80; ++i) letters += "\u1100\u1161";
+    expect(("/dir/" + letters).c_str(), 0, want);
+  }
 
   // The optional single-lookup path must agree with the walk and must not
   // reuse the previous identity of a writable directory.
@@ -1513,6 +1559,53 @@ int main() {
     }
   }
 
+  // "/.vol/FSID/OBJID[/NAME...]" (XNU CONFIG_VOLFS): the name of the object takes its place.
+  path::g_path_of_id = [](int32_t fsid, uint64_t ino, char* out, size_t cap) {
+    const char* name = fsid != 5 ? nullptr : ino == 2 ? "/" : ino == 7 ? "/dir" : ino == 8 ? "/dir/file" : ino == 9 ? "/link" : ino == 10 ? "/.vol/5/10" : nullptr;
+    // The kernel checks a name it kept, which can look like an id itself.
+    char real[path::kMax];
+    if (name && path::resolve_real(name, false, real)) return false;
+    if (!name || strlen(name) >= cap) return false;
+    strcpy(out, name);
+    return true;
+  };
+  at("/dir/file", want);
+  expect("/.vol/5/8", 0, want);
+  expect("/.vol/5/7/file", 0, want);
+  expect("/.vol/5//7//file", 0, want);
+  expect("/.vol/5/7/../dir/file", 0, want);
+  expect("/.vol/5/2/dir/file", 0, want);
+  expect("/.vol/5/9/file", 0, want);
+  expect("/.nofollow/.vol/5/8", 0, want);
+  expect("/.nofollow/.vol/5/9/file", darwin::ELOOP_);
+  expect("/.vol/5/8/..", darwin::ENOTDIR_);
+  at("/link", want);
+  expect("/.vol/5/9", 0, want, false);
+  at("/dir/absent", want);
+  expect("/.vol/5/7/absent", 0, want);  // the host call reports it
+  snprintf(want, sizeof want, "%s/", root);
+  expect("/.vol/5/2", 0, want);
+  expect("/.vol/5/@", 0, want);
+  // Any other path that begins so is looked up as it is, in a folder ".vol" if there is one.
+  at("/.vol", want); mkdir(want, 0755);
+  expect("/.vol", 0, want);
+  expect("/.vol/", 0, want);
+  for (const char* bad : {"/.vol/5/6", "/.vol/6/8", "/.vol/5", "/.vol/5/", "/.vol/abc", "/.vol/5/8x", "/.vol/5/x", "/.vol/5/@/dir",
+                          "/.vol/-5/8", "/.vol/ 5/8", "/.vol/+5/8", "/.vol/5/-8", "/.vol/0/8", "/.vol/4294967301/8",
+                          "/.vol/18446744073709551621/8", "/.vol/5/18446744073709551624"}) {
+    char found[path::kMax];
+    if (path::resolve(bad, true, found) == 0 && access(found, F_OK) == 0) {
+      fprintf(stderr, "FAIL %s names %s\n", bad, found);
+      ++failures;
+    }
+  }
+  at("/.vol/5", p); mkdir(p, 0755);
+  at("/.vol/5/10", want);
+  expect("/.vol/5/10", 0, want);
+  rmdir(p);
+  at("/.vol", p); rmdir(p);
+  expect(("/.vol/5/7/" + std::string(path::kMax - 12, 'x')).c_str(), darwin::ENAMETOOLONG_);
+
   // chroot(2): absolute names, ".." and absolute link targets stop at the new root.
   {
     at("/jail", p); mkdir(p, 0755);
@@ -1534,7 +1627,14 @@ int main() {
       // A file and a missing name are not roots: ENOTDIR and ENOENT.
       check(1, path::chroot("/dir/file") == darwin::ENOTDIR_);
       check(2, path::chroot("/missing") == darwin::ENOENT_);
-      check(3, path::chroot("/jail") == 0);
+      // The root moves while an id is looked up: the name it has is used as seen from the root
+      // the lookup began with.
+      path::g_path_of_id = [](int32_t, uint64_t, char* out, size_t) {
+        strcpy(out, "/jail/in/file");
+        return path::chroot("/jail") == 0;
+      };
+      snprintf(expect, sizeof expect, "%s/jail/in/file", root);
+      check(3, path::resolve("/.vol/5/7", true, host) == 0 && !strcmp(host, expect) && path::chrooted());
       // An absolute name is inside the root; ".." at the root is the root itself.
       snprintf(expect, sizeof expect, "%s/jail/in/file", root);
       check(4, path::resolve("/in/file", true, host) == 0 && !strcmp(host, expect));
@@ -1544,6 +1644,15 @@ int main() {
       check(7, path::resolve("/up/..", true, host) == 0 && !strcmp(host, expect));
       snprintf(expect, sizeof expect, "%s/jail/in", root);
       check(8, path::resolve("/up/../in", true, host) == 0 && !strcmp(host, expect));
+      // An object by id is named from the new root, and one outside it is not found.
+      path::g_path_of_id = [](int32_t, uint64_t ino, char* out, size_t) {
+        strcpy(out, ino == 7 ? "/jail/in" : ino == 8 ? "/dir/file" : "/jail");
+        return true;
+      };
+      snprintf(expect, sizeof expect, "%s/jail/in/file", root);
+      check(40, path::resolve("/.vol/5/7/file", true, host) == 0 && !strcmp(host, expect));
+      check(41, path::resolve("/.vol/5/6/in/file", true, host) == 0 && !strcmp(host, expect));
+      check(42, path::resolve("/.vol/5/8", true, host) != 0 || access(host, F_OK) != 0);
       // An absolute link target names a path inside the root as well.
       snprintf(expect, sizeof expect, "%s/jail/dir/file", root);
       check(9, path::resolve("/abs", true, host) == 0 && !strcmp(host, expect));
@@ -1599,7 +1708,8 @@ int main() {
   // Clean up.
   at("/dir/file", p); unlink(p);
   at("/dir/sub", p); rmdir(p);
-  at("/dir", p); rmdir(p);
+  std::error_code gone;
+  at("/dir", p); std::filesystem::remove_all(p, gone);
   at("/link", p); unlink(p);
   at("/other", p); rmdir(p);
   if (rmdir(root) != 0) {
