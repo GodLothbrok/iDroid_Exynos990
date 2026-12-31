@@ -512,31 +512,47 @@ void (*g_set_symlink_mode)(uint64_t dev, uint64_t ino, uint16_t mode) = nullptr;
 bool (*g_get_symlink_mode)(uint64_t dev, uint64_t ino, uint16_t* mode) = nullptr;
 void (*g_forget_symlink_mode)(uint64_t dev, uint64_t ino) = nullptr;
 
+// The guest's own system tree: the firmware's /System, /usr, /bin and /sbin. A device mounts
+// the volume holding them read-only, and nothing in the guest writes there; the metadata the
+// kernel keeps for those paths is the host's for the same reason (is_immutable_system_path).
+// /usr/local is not part of it: on the Mac it is a firmlink into the Data volume, and installers
+// and package managers write there on both.
+static bool is_system_tree_host_path(const char* host_path) {
+  if (!host_path) return false;
+  const char* root = path::root();
+  const size_t rl = path::root_len();
+  if (!rl || strncmp(host_path, root, rl) != 0) return false;
+  const char* rel = host_path + rl;
+  if (rel[0] != '/') return false;
+  // The Mac's System volume is sealed where the firmware says it is, and its Data volume lives
+  // below /System too: is_macos_sealed_guest_path() is the list that tells them apart.
+  if (g_macos_ssv) return is_macos_sealed_guest_path(rel);
+  auto match = [&](const char* prefix, size_t n) {
+    return strncmp(rel, prefix, n) == 0 && (rel[n] == 0 || rel[n] == '/');
+  };
+  if (match("/usr/local", 10)) return false;
+  return match("/System", 7) || match("/usr", 4) || match("/bin", 4) || match("/sbin", 5);
+}
+
 bool is_read_only_host_path(const char* host_path) {
-  return host_path && (is_macos_sealed_host_path(host_path) ||
+  return host_path && (is_system_tree_host_path(host_path) || is_macos_sealed_host_path(host_path) ||
                        (g_on_attached_volume && g_on_attached_volume(host_path)));
 }
 
-namespace {
-// Whether fd's file is on an attached volume. Out of line: its path buffer would otherwise
-// be in the frame of every caller of is_read_only_fd (set_guest_mode, under clonefile's deep
-// recursion on the signal stack, among them).
-[[gnu::noinline]] bool fd_on_attached_volume(int fd) {
-  char proc[32], buf[4096];
-  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
-  ssize_t n = readlink(proc, buf, sizeof buf - 1);
-  if (n <= 0) return false;
-  buf[n] = 0;
-  return g_on_attached_volume(buf);
-}
-}  // namespace
-
 bool is_read_only_fd(int fd) {
   if (fd < 0) return false;
-  if (is_macos_sealed_fd(fd)) return true;
-  // Only while a volume is attached or an attach's or eject's hidden folder may be there.
-  if (!g_read_only_folders || !g_on_attached_volume || !g_read_only_folders()) return false;
-  return fd_on_attached_volume(fd);
+  // The file's own name, once: a descriptor answers to the rules its path does
+  // (is_read_only_host_path), the guest's system tree among them, so a mode change through a
+  // descriptor cannot reach what the same name may not.
+  char proc[32], buf[4096];
+  path::format_proc_self_fd(proc, sizeof proc, fd);
+  const ssize_t n = readlink(proc, buf, sizeof buf - 1);
+  if (n <= 0) return false;
+  buf[n] = 0;
+  if (is_read_only_host_path(buf)) return true;
+  // An attach's or eject's hidden folder is read-only while its volume is not there yet.
+  return g_read_only_folders && g_read_only_folders() && g_on_attached_volume &&
+         g_on_attached_volume(buf);
 }
 
 int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags,
@@ -782,6 +798,16 @@ uint32_t pty_owner(unsigned n) __attribute__((weak));
 
 namespace idroid::darwin {
 
+// fgetxattr, also of an O_PATH descriptor: it has no xattrs of its own (EBADF), and its
+// /proc/self/fd/N name leads to the same open file.
+static ssize_t open_file_xattr(int fd, const char* key, void* data, size_t size) {
+  ssize_t n = fgetxattr(fd, key, data, size);
+  if (n >= 0 || errno != EBADF) return n;
+  char proc[32];
+  path::format_proc_self_fd(proc, sizeof proc, fd);
+  return getxattr(proc, key, data, size);
+}
+
 void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool follow,
                       bool need_owner, bool need_mode) {
   const bool immutable = host_path && is_immutable_system_path(host_path);
@@ -795,7 +821,7 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
     for (const char* b = strchr(rel, 'B'); b; b = strchr(b + 1, 'B')) {
       if (b > rel && b[-1] == '/' && strncmp(b, "Blobs/.idroid/", 14) == 0) {
         uint32_t links;
-        ssize_t n = fd >= 0 ? fgetxattr(fd, kBlobLinks, &links, sizeof links)
+        ssize_t n = fd >= 0 ? open_file_xattr(fd, kBlobLinks, &links, sizeof links)
                             : lgetxattr(host_path, kBlobLinks, &links, sizeof links);
         if (n == sizeof links) st.st_nlink = links;
         break;
@@ -827,7 +853,7 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
   }
   if (need_owner) {
     uint32_t own[2];
-    ssize_t on = fd >= 0 ? fgetxattr(fd, kOwnerAttr, own, 8)
+    ssize_t on = fd >= 0 ? open_file_xattr(fd, kOwnerAttr, own, 8)
                          : (follow ? getxattr(host_path, kOwnerAttr, own, 8) : lgetxattr(host_path, kOwnerAttr, own, 8));
     if (on == 8) {
       st.st_uid = own[0];
@@ -853,7 +879,7 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
     return;
   }
   uint16_t v;
-  ssize_t n = fd >= 0 ? fgetxattr(fd, kModeAttr, &v, 2)
+  ssize_t n = fd >= 0 ? open_file_xattr(fd, kModeAttr, &v, 2)
                       : (follow ? getxattr(host_path, kModeAttr, &v, 2) : lgetxattr(host_path, kModeAttr, &v, 2));
   if (n == 2) st.st_mode = (st.st_mode & S_IFMT) | (v & 07777);
 }
